@@ -79,6 +79,16 @@ class BitrixClient:
     ) -> dict[str, Any]:
         """Collect all Deal, Buyer, Seller, and Product details needed for KP rendering."""
         deal = self.call("crm.deal.get", {"id": deal_id})
+        deal_fields = self.call("crm.deal.fields") or {}
+        for fname in ("UF_CRM_KP_PAYMENT_TERMS", "UF_CRM_KP_DELIVERY_TERMS"):
+            raw_val = deal.get(fname)
+            if raw_val and fname in deal_fields:
+                items = {str(it["ID"]): it["VALUE"] for it in (deal_fields[fname].get("items") or [])}
+                if isinstance(raw_val, list):
+                    deal[fname] = ", ".join(items.get(str(v), str(v)) for v in raw_val)
+                else:
+                    deal[fname] = items.get(str(raw_val), str(raw_val))
+
         rows = self.call("crm.deal.productrows.get", {"id": deal_id}) or []
 
         buyer = self._fetch_company_block(deal.get("COMPANY_ID"))
