@@ -5,7 +5,7 @@ import re
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi import BackgroundTasks, FastAPI, HTTPException, Request, Response
 from fastapi.responses import HTMLResponse, JSONResponse
 
 from b24_client import BitrixClient
@@ -33,6 +33,7 @@ PROP_PURPOSE = os.environ.get("PROP_KP_PURPOSE", "PROPERTY_99")
 PROP_SPECS = os.environ.get("PROP_KP_SPECS", "PROPERTY_101")
 PROP_KIT = os.environ.get("PROP_KP_KIT", "PROPERTY_103")
 PROP_PHOTO = os.environ.get("PROP_MORE_PHOTO", "PROPERTY_45")
+CONTRACT_TEMPLATE_ID = os.environ.get("CONTRACT_TEMPLATE_ID", "55")
 
 app = FastAPI(title="ZEROLAB Bitrix24 KP Generator", version="1.0.0")
 
@@ -136,6 +137,55 @@ def download_kp(deal_id: int) -> Response:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
 
+def _extract_doc_id(request: Request, payload: dict[str, Any]) -> int | None:
+    """Extract document ID from ?doc_id=123 or Bitrix24 ONCRMDOCUMENTGENERATORDOCUMENTADD payload."""
+    q_id = request.query_params.get("doc_id") or payload.get("doc_id")
+    if q_id and str(q_id).isdigit():
+        return int(q_id)
+    # JSON format: {"data": {"FIELDS": {"ID": "123"}}}
+    data = payload.get("data")
+    if isinstance(data, dict):
+        fields = data.get("FIELDS")
+        if isinstance(fields, dict) and str(fields.get("ID", "")).isdigit():
+            return int(fields["ID"])
+    # Form-urlencoded format: data[FIELDS][ID] = "123"
+    for k, v in payload.items():
+        if k in ("data[FIELDS][ID]", "data[ID]") and str(v).isdigit():
+            return int(v)
+    return None
+
+
+async def _parse_payload(request: Request) -> dict[str, Any]:
+    """Parse JSON or form-urlencoded body without requiring python-multipart."""
+    if request.method != "POST":
+        return {}
+    ctype = request.headers.get("content-type", "")
+    if "application/json" in ctype:
+        return await request.json()
+    raw = (await request.body()).decode("utf-8", errors="ignore")
+    if not raw:
+        return {}
+    from urllib.parse import parse_qs
+    return {k: v[0] if len(v) == 1 else v for k, v in parse_qs(raw).items()}
+
+
+@app.api_route("/webhook/contract-added", methods=["GET", "POST"])
+async def webhook_contract_added(request: Request, background_tasks: BackgroundTasks) -> JSONResponse:
+    """Handle Bitrix24 ONCRMDOCUMENTGENERATORDOCUMENTADD and attach contract PDF to UF_CRM_REQUEST_FILES."""
+    payload = await _parse_payload(request)
+    doc_id = _extract_doc_id(request, payload)
+    if not doc_id:
+        raise HTTPException(status_code=400, detail="Missing doc_id")
+    if request.query_params.get("sync") == "1":
+        try:
+            res = BitrixClient(B24_WEBHOOK).attach_contract_to_deal(doc_id, CONTRACT_TEMPLATE_ID)
+            return JSONResponse(res)
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+    background_tasks.add_task(BitrixClient(B24_WEBHOOK).attach_contract_to_deal, doc_id, CONTRACT_TEMPLATE_ID)
+    return JSONResponse({"status": "accepted", "doc_id": doc_id})
+
+
 @app.api_route("/webhook/generate-kp", methods=["GET", "POST"])
 async def webhook_generate_kp(request: Request) -> JSONResponse:
     payload: dict[str, Any] = {}
@@ -155,6 +205,55 @@ async def webhook_generate_kp(request: Request) -> JSONResponse:
         return JSONResponse({"status": "ok", "deal_id": deal_id, "filename": filename, "bytes": len(pdf_bytes)})
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+def _extract_doc_id(request: Request, payload: dict[str, Any]) -> int | None:
+    """Extract document ID from ?doc_id=123 or Bitrix24 ONCRMDOCUMENTGENERATORDOCUMENTADD payload."""
+    q_id = request.query_params.get("doc_id") or payload.get("doc_id")
+    if q_id and str(q_id).isdigit():
+        return int(q_id)
+    # JSON format: {"data": {"FIELDS": {"ID": "123"}}}
+    data = payload.get("data")
+    if isinstance(data, dict):
+        fields = data.get("FIELDS")
+        if isinstance(fields, dict) and str(fields.get("ID", "")).isdigit():
+            return int(fields["ID"])
+    # Form-urlencoded format: data[FIELDS][ID] = "123"
+    for k, v in payload.items():
+        if k in ("data[FIELDS][ID]", "data[ID]") and str(v).isdigit():
+            return int(v)
+    return None
+
+
+async def _parse_payload(request: Request) -> dict[str, Any]:
+    """Parse JSON or form-urlencoded body without requiring python-multipart."""
+    if request.method != "POST":
+        return {}
+    ctype = request.headers.get("content-type", "")
+    if "application/json" in ctype:
+        return await request.json()
+    raw = (await request.body()).decode("utf-8", errors="ignore")
+    if not raw:
+        return {}
+    from urllib.parse import parse_qs
+    return {k: v[0] if len(v) == 1 else v for k, v in parse_qs(raw).items()}
+
+
+@app.api_route("/webhook/contract-added", methods=["GET", "POST"])
+async def webhook_contract_added(request: Request, background_tasks: BackgroundTasks) -> JSONResponse:
+    """Handle Bitrix24 ONCRMDOCUMENTGENERATORDOCUMENTADD and attach contract PDF to UF_CRM_REQUEST_FILES."""
+    payload = await _parse_payload(request)
+    doc_id = _extract_doc_id(request, payload)
+    if not doc_id:
+        raise HTTPException(status_code=400, detail="Missing doc_id")
+    if request.query_params.get("sync") == "1":
+        try:
+            res = BitrixClient(B24_WEBHOOK).attach_contract_to_deal(doc_id, CONTRACT_TEMPLATE_ID)
+            return JSONResponse(res)
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+    background_tasks.add_task(BitrixClient(B24_WEBHOOK).attach_contract_to_deal, doc_id, CONTRACT_TEMPLATE_ID)
+    return JSONResponse({"status": "accepted", "doc_id": doc_id})
 
 
 if __name__ == "__main__":

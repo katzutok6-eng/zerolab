@@ -248,6 +248,60 @@ class BitrixClient:
             },
         )
 
+    def attach_contract_to_deal(self, doc_id: int, contract_template_id: str = "55") -> dict[str, Any]:
+        """Fetch a generated contract document from Bitrix24 and append it to Deal UF_CRM_REQUEST_FILES."""
+        import time
+
+        res = self.call("crm.documentgenerator.document.get", {"id": doc_id}) or {}
+        doc = res.get("document") or {}
+        if str(doc.get("templateId") or "") != str(contract_template_id):
+            return {"status": "ignored", "reason": "template_mismatch", "templateId": doc.get("templateId")}
+        if str(doc.get("entityTypeId") or "") != "2" or not doc.get("entityId"):
+            return {"status": "ignored", "reason": "not_a_deal", "entityTypeId": doc.get("entityTypeId")}
+
+        deal_id = int(doc["entityId"])
+        file_url = doc.get("pdfUrlMachine")
+        ext = "pdf"
+        for _ in range(6):
+            if file_url:
+                break
+            time.sleep(2)
+            res = self.call("crm.documentgenerator.document.get", {"id": doc_id}) or {}
+            doc = res.get("document") or {}
+            file_url = doc.get("pdfUrlMachine")
+
+        if not file_url:
+            file_url = doc.get("downloadUrlMachine")
+            ext = "docx"
+        if not file_url:
+            raise RuntimeError(f"Document {doc_id} has no downloadable URL")
+
+        resp = httpx.get(file_url, follow_redirects=True, timeout=30.0)
+        resp.raise_for_status()
+        file_bytes = resp.content
+
+        raw_title = (doc.get("title") or f"Договор_{doc_id}").strip()
+        safe_title = re.sub(r'[\\/:*?"<>|]+', "_", raw_title)
+        filename = f"{safe_title}.{ext}"
+        b64_file = base64.b64encode(file_bytes).decode("ascii")
+
+        deal = self.call("crm.deal.get", {"id": deal_id}) or {}
+        existing = deal.get("UF_CRM_REQUEST_FILES") or []
+        if not isinstance(existing, list):
+            existing = [existing]
+        kept: list[Any] = [int(f["id"]) for f in existing if isinstance(f, dict) and f.get("id")]
+        kept.append([filename, b64_file])
+
+        self.call(
+            "crm.item.update",
+            {
+                "entityTypeId": 2,
+                "id": deal_id,
+                "fields": {"ufCrmRequestFiles": kept},
+            },
+        )
+        return {"status": "ok", "deal_id": deal_id, "doc_id": doc_id, "filename": filename, "bytes": len(file_bytes)}
+
 
 def _parse_kv_lines(raw: str, sep: str = ":") -> list[tuple[str, str]]:
     """Parse 'Param: Value' lines for technical characteristics table."""
